@@ -1,4 +1,4 @@
-// The token radar's model (radar-5): one sealed snapshot of the protocol universe in, one ranked
+// The token radar's model (radar-6): one sealed snapshot of the protocol universe in, one ranked
 // board of pre-token protocols out — and this time the pricing model is not asserted, it is
 // FITTED to the snapshot's own traded protocols and TESTED out of sample before it prices a
 // single launch.
@@ -53,6 +53,37 @@
 // its class and its reason are printed on the row and in its detail view, never applied
 // silently: the reader sees the curve's value, the factor and the result, and can disagree
 // with the factor while keeping the value.
+//
+// Radar-6 adds the three things the top of this board's field had and radar-5 did not.
+//
+// First, a TOKEN-ODDS term. Radar-5's implied value was the value if a token launches, full
+// stop; radar-6 multiplies it by the record of the snapshot itself — of the protocols standing
+// in the record, the share that carry a token — fitted per protocol from its own figures
+// (size, age on record, chain count, seven-day growth) and scored out of sample before it is
+// allowed to move a single price. The odds are a logistic fit over every protocol in the
+// snapshot, the outcome being whether the record shows a token; each candidate term must
+// improve the Brier score in BOTH a ten-fold test and a walk-forward test to be kept, and the
+// term table — kept, tested-not-kept, must-not-help — is published with the scores. Implied
+// value is then (value if a token launches) x token odds, and the dashboard says in so many
+// words what the odds are: the peers' record, not a forecast of whether or when a launch
+// comes — this bounty prices what a token would be worth if it launched, and the odds term is
+// read off the same sealed record, never beyond it.
+//
+// Second, the value contest is tested TWICE. Leave-one-out stays, and beside it a
+// walk-forward test: the priced peers are ordered by the day DefiLlama began tracking them,
+// fitted on the earlier windows and scored on the later ones, so a candidate must price peers
+// that arrived after the ones it learned from. The walk-forward test picks the winner
+// (leave-one-out breaks near-ties), and the printed ranges are audited the same way: the
+// share of held-out peers whose recorded cap actually falls inside the p10–p90 the model
+// would have printed for them, measured in both tests against the 80% the band claims.
+//
+// Third, the farm netting grows the figure the leaders print: a NET/HOUR for every plan —
+// the odds-weighted expected claim at the plan's own size (a published 10% drop share of the
+// implied value, taken pro-rata against TVL), minus the plan's cost, divided by the plan's
+// own hours — benchmarked on the method page against a $25 hourly floor and a T-bill's 4.5%.
+// And the dashboard carries an integrity strip: the snapshot's coverage, staleness and
+// missing-field rates, and the checks the board's own totals must pass, computed from the
+// snapshot at build time and printed where the reader can see them.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -78,7 +109,7 @@ export interface Snapshot {
 }
 
 /** The model's version label, stated on the dashboard. */
-export const MODEL_VERSION = 'radar-5';
+export const MODEL_VERSION = 'radar-6';
 
 /** The model's constants, stated on the dashboard so the claim can be re-run by hand. */
 export const MODEL = {
@@ -113,6 +144,15 @@ export const MODEL = {
   haircut_bridge: 0.3,
   haircut_version: 0.35,
   haircut_exchange: 0.1,
+  // Radar-6: the token odds are clipped to this band — the record never supports certainty
+  // either way — and the farm netting's published economics: the share of a launch a drop
+  // puts in farmers' hands, the hourly floor a plan's net is benchmarked against, and the
+  // risk-free rate the tied-up capital is compared with on the method page.
+  odds_clip_lo: 0.02,
+  odds_clip_hi: 0.98,
+  farm_drop_share: 0.1,
+  hourly_floor_usd: 25,
+  t_bill_pct: 4.5,
 } as const;
 
 /** Categories whose members are a product of another asset, not a launch candidate of their own. */
@@ -452,7 +492,7 @@ export const CANDIDATES: Candidate[] = [
   },
 ];
 
-/** One candidate's out-of-sample report card from the leave-one-out contest. */
+/** One candidate's out-of-sample report card, from either of the contest's two tests. */
 export interface ValidationRow {
   id: string;
   name: string;
@@ -462,46 +502,103 @@ export interface ValidationRow {
   within_2x_pct: number;
 }
 
-/** The whole contest: every candidate's card, the winner, and its coefficients. */
+/** The walk-forward half of the contest: expanding windows over listing date. */
+export interface WalkForward {
+  folds: number;
+  peers_tested: number;
+  rows: ValidationRow[];
+  winner: string;
+  winner_name: string;
+}
+
+/** The range audit: how often a held-out peer's real cap lands inside the printed band. */
+export interface RangeHonesty {
+  band: string;
+  target_pct: number;
+  loo: { peers_tested: number; inside_pct: number };
+  walk_forward: { peers_tested: number; inside_pct: number };
+}
+
+/** The whole contest: both tests' cards, the winner, its coefficients and the range audit. */
 export interface Validation {
   peers_priced: number;
   rows: ValidationRow[];
+  walk_forward: WalkForward;
+  range_honesty: RangeHonesty;
   winner: string;
   winner_name: string;
   coefficients: Record<string, number>;
 }
 
+/** The day a protocol's record begins, as a sortable number; null when DefiLlama records none. */
+function listingTime(p: SnapshotProtocol): number | null {
+  if (p.listed_at === null) return null;
+  const t = Date.parse(`${p.listed_at}T00:00:00Z`);
+  return Number.isFinite(t) ? t : null;
+}
+
 /**
- * Leave-one-out over the priced peers: each candidate is refit without one peer and must
- * predict that peer's recorded market cap. The winner has the lowest median absolute log10
- * error; ties break toward the simpler candidate (the order above).
+ * Expanding-window splits over listing date, shared by every walk-forward test in this file.
+ * The dated items are ordered by the day tracking began (slug breaks ties); the first of four
+ * segments is the seed training window and is never scored, and each later segment is scored
+ * against a fit on everything listed before it. An item with no listing date joins every
+ * training window — its record has no date to be "after" — and is never scored.
  */
-export function runValidation(peers: PricedPeer[]): Validation {
-  const rows: ValidationRow[] = CANDIDATES.map((c) => {
-    const errors: number[] = [];
-    let within = 0;
-    for (let i = 0; i < peers.length; i++) {
-      const rest = peers.filter((_, j) => j !== i);
-      const predict = c.fit(rest);
-      const held = peers[i]!;
-      const predicted = predict(held.p, held.adj);
-      const err = Math.abs(Math.log10(predicted / held.p.mcap_usd!));
-      errors.push(err);
-      if (err <= Math.log10(2)) within++;
-    }
-    return {
-      id: c.id,
-      name: c.name,
-      describe: c.describe,
-      median_abs_log_error: round4(median(errors)),
-      mean_abs_log_error: round4(errors.reduce((s, v) => s + v, 0) / Math.max(errors.length, 1)),
-      within_2x_pct: round2((100 * within) / Math.max(peers.length, 1)),
-    };
-  });
+export function walkForwardSplits<T extends { p: SnapshotProtocol }>(items: T[], segments = 4): { train: T[]; test: T[] }[] {
+  const undated = items.filter((x) => listingTime(x.p) === null);
+  const dated = items
+    .filter((x) => listingTime(x.p) !== null)
+    .sort((a, b) => listingTime(a.p)! - listingTime(b.p)! || (a.p.slug < b.p.slug ? -1 : 1));
+  const splits: { train: T[]; test: T[] }[] = [];
+  for (let s = 1; s < segments; s++) {
+    const trainEnd = Math.floor((dated.length * s) / segments);
+    const testEnd = Math.floor((dated.length * (s + 1)) / segments);
+    const test = dated.slice(trainEnd, testEnd);
+    if (test.length === 0) continue;
+    splits.push({ train: [...undated, ...dated.slice(0, trainEnd)], test });
+  }
+  return splits;
+}
+
+/** One candidate's errors collected over a set of (fit set, held-out peer) pairs. */
+function contestRow(c: Candidate, pairs: { train: PricedPeer[]; held: PricedPeer }[]): ValidationRow {
+  const errors: number[] = [];
+  let within = 0;
+  for (const { train, held } of pairs) {
+    const predicted = c.fit(train)(held.p, held.adj);
+    const err = Math.abs(Math.log10(predicted / held.p.mcap_usd!));
+    errors.push(err);
+    if (err <= Math.log10(2)) within++;
+  }
+  return {
+    id: c.id,
+    name: c.name,
+    describe: c.describe,
+    median_abs_log_error: round4(median(errors)),
+    mean_abs_log_error: round4(errors.reduce((s, v) => s + v, 0) / Math.max(errors.length, 1)),
+    within_2x_pct: round2((100 * within) / Math.max(pairs.length, 1)),
+  };
+}
+
+/**
+ * Walk-forward over the priced peers: fit on the peers listed in the earlier windows, predict
+ * the peers listed later. A candidate that only wins by having seen its test set's era — the
+ * failure leave-one-out cannot detect — loses here.
+ */
+export function runWalkForward(peers: PricedPeer[]): WalkForward {
+  const splits = walkForwardSplits(peers);
+  const rows = CANDIDATES.map((c) =>
+    contestRow(c, splits.flatMap((s) => s.test.map((held) => ({ train: s.train, held })))),
+  );
   let winner = rows[0]!;
   for (const r of rows) if (r.median_abs_log_error < winner.median_abs_log_error) winner = r;
-  const candidate = CANDIDATES.find((c) => c.id === winner.id)!;
-  return { peers_priced: peers.length, rows, winner: winner.id, winner_name: winner.name, coefficients: candidate.coefficients(peers) };
+  return {
+    folds: splits.length,
+    peers_tested: splits.reduce((s, x) => s + x.test.length, 0),
+    rows,
+    winner: winner.id,
+    winner_name: winner.name,
+  };
 }
 
 /** A deterministic PRNG (mulberry32): the bootstrap must write the same bytes on both runs. */
@@ -516,12 +613,82 @@ function mulberry32(seed: number): () => number {
   };
 }
 
+/** The refits the range audit runs per held-out peer: fewer than the board's 200, seeded apart. */
+const HONESTY_REPS = 40;
+const HONESTY_SEED = 0x51ab3f77;
+
+/**
+ * The range audit for the winning candidate: for each held-out peer, refit the winner on
+ * bootstrap resamples of the remaining peers and read the p10–p90 it would print for the
+ * held-out peer; the audit is the share of held-out peers whose recorded cap falls inside
+ * that band. Run under both tests — leave-one-out (train = all other peers) and walk-forward
+ * (train = the earlier windows) — against the 80% the band's width claims.
+ */
+function rangeHonesty(peers: PricedPeer[], winnerId: string): RangeHonesty {
+  const candidate = CANDIDATES.find((c) => c.id === winnerId)!;
+  const audit = (pairs: { train: PricedPeer[]; held: PricedPeer }[]): { peers_tested: number; inside_pct: number } => {
+    let inside = 0;
+    for (const { train, held } of pairs) {
+      const rand = mulberry32(HONESTY_SEED);
+      const values: number[] = [];
+      for (let rep = 0; rep < HONESTY_REPS; rep++) {
+        const sample: PricedPeer[] = [];
+        for (let i = 0; i < train.length; i++) sample.push(train[Math.floor(rand() * train.length)]!);
+        values.push(candidate.fit(sample)(held.p, held.adj));
+      }
+      const lo = quantile(values, 0.1);
+      const hi = quantile(values, 0.9);
+      if (held.p.mcap_usd! >= lo && held.p.mcap_usd! <= hi) inside++;
+    }
+    return { peers_tested: pairs.length, inside_pct: pairs.length > 0 ? round2((100 * inside) / pairs.length) : 0 };
+  };
+  const looPairs = peers.map((held, i) => ({ train: peers.filter((_, j) => j !== i), held }));
+  const wfPairs = walkForwardSplits(peers).flatMap((s) => s.test.map((held) => ({ train: s.train, held })));
+  return {
+    band: `p10–p90 of ${HONESTY_REPS} seeded refits`,
+    target_pct: 80,
+    loo: audit(looPairs),
+    walk_forward: audit(wfPairs),
+  };
+}
+
+/**
+ * The contest, tested twice. Leave-one-out: each candidate is refit without one peer and must
+ * predict that peer's recorded market cap. Walk-forward: each candidate is fitted on the
+ * earlier listing windows and must predict the later ones. The walk-forward test picks the
+ * winner — it is the only one of the two that respects time — and leave-one-out breaks a
+ * near-tie (a median-error gap of 0.005 or less, candidate order breaking a dead heat). The
+ * winner's printed ranges are then audited under both tests before the winner prices the board.
+ */
+export function runValidation(peers: PricedPeer[]): Validation {
+  const looPairs = peers.map((held, i) => ({ train: peers.filter((_, j) => j !== i), held }));
+  const rows = CANDIDATES.map((c) => contestRow(c, looPairs));
+  const walkForward = runWalkForward(peers);
+  const looById = new Map(rows.map((r) => [r.id, r]));
+  const bestWf = Math.min(...walkForward.rows.map((r) => r.median_abs_log_error));
+  const contenders = walkForward.rows.filter((r) => r.median_abs_log_error <= bestWf + 0.005);
+  let winnerRow = contenders[0]!;
+  for (const r of contenders) {
+    if (looById.get(r.id)!.median_abs_log_error < looById.get(winnerRow.id)!.median_abs_log_error) winnerRow = r;
+  }
+  const candidate = CANDIDATES.find((c) => c.id === winnerRow.id)!;
+  return {
+    peers_priced: peers.length,
+    rows,
+    walk_forward: walkForward,
+    range_honesty: rangeHonesty(peers, winnerRow.id),
+    winner: winnerRow.id,
+    winner_name: winnerRow.name,
+    coefficients: candidate.coefficients(peers),
+  };
+}
+
 /**
  * Refit the winning candidate on bootstrap resamples of the peer set and re-price every board
  * candidate: per protocol, the refits' implied values and ranks, for the published ranges.
  * The optional transform is applied to each refit's price before values and ranks are read —
- * the board passes its product discount, so a product row's range and rank range describe the
- * discounted figure it actually prints, not the curve's undiscounted read.
+ * the board passes its product discount and its token odds, so a row's range and rank range
+ * describe the odds-weighted figure it actually prints, not the curve's undiscounted read.
  */
 export function bootstrapRanges(
   peers: PricedPeer[],
@@ -550,6 +717,218 @@ export function bootstrapRanges(
     });
   }
   return collected;
+}
+
+// ---- The token-odds term (radar-6) ------------------------------------------------------------------
+
+/** One candidate term of the odds model: a name, what it reads, and the feature it contributes. */
+export interface OddsTermDef {
+  id: string;
+  name: string;
+  describe: string;
+  raw: (p: SnapshotProtocol, asOf: string) => number;
+}
+
+/**
+ * The terms the odds model may use — each one a figure the snapshot itself records, nothing
+ * fetched and nothing asserted. A term earns its place only by improving the Brier score in
+ * both out-of-sample tests (see fitTokenOdds); the table it produces is published.
+ */
+export const ODDS_TERMS: OddsTermDef[] = [
+  {
+    id: 'size',
+    name: 'Size',
+    describe: 'log10 of TVL — what a dollar of record is worth starts with how much record there is',
+    raw: (p) => Math.log10(Math.max(p.tvl_usd, 1)),
+  },
+  {
+    id: 'age',
+    name: 'Age on record',
+    describe: 'log10 of days since DefiLlama began tracking it (an unrecorded age reads as 300 days, as elsewhere in this model)',
+    raw: (p, asOf) => Math.log10((ageDays(asOf, p.listed_at) ?? MODEL.unknown_age_days) + 30),
+  },
+  {
+    id: 'chains',
+    name: 'Chain count',
+    describe: 'how many chains the protocol is deployed on, capped at 8 — reach as the record states it',
+    raw: (p) => Math.min(p.chains.length, 8),
+  },
+  {
+    id: 'growth',
+    name: '7-day TVL growth',
+    describe: 'the snapshot’s seven-day TVL change in per cent, clipped to the momentum band; unreported reads as no change',
+    raw: (p) => {
+      const g = typeof p.change_7d === 'number' && Number.isFinite(p.change_7d) ? p.change_7d : 0;
+      return Math.min(MODEL.momentum_cap_pct, Math.max(MODEL.momentum_floor_pct, g));
+    },
+  },
+];
+
+/** One odds term's report card: its two held-out Brier scores and the verdict they earn. */
+export interface OddsTermRow {
+  id: string;
+  name: string;
+  describe: string;
+  brier_10fold: number;
+  brier_walkforward: number;
+  verdict: 'kept' | 'tested, not kept' | 'must not help';
+}
+
+/** The odds model whole: the record it fitted, both tests' scores, the terms and the weights. */
+export interface OddsReport {
+  records: number;
+  token_bearing: number;
+  base_rate: number;
+  brier_base_10fold: number;
+  brier_base_walkforward: number;
+  brier_10fold: number;
+  brier_walkforward: number;
+  terms: OddsTermRow[];
+  kept_terms: string[];
+  coefficients: Record<string, number>;
+}
+
+/** One training row for the odds fit: a protocol and whether its record carries a token. */
+interface OddsRow {
+  p: SnapshotProtocol;
+  y: number;
+}
+
+const sigmoid = (z: number): number => 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
+const clipOdds = (v: number): number => Math.min(MODEL.odds_clip_hi, Math.max(MODEL.odds_clip_lo, v));
+
+/**
+ * A logistic fit by full-batch gradient descent: features standardized on the fit set, an
+ * L2 pull on the term weights (never on the intercept), fixed iterations and a fixed step, so
+ * the same record always fits the same weights. Returns the predictor and the fitted weights
+ * (per standard deviation of each term), so the published coefficients are the fit's own.
+ */
+function fitLogistic(rows: OddsRow[], termIds: string[], asOf: string): { predict: (p: SnapshotProtocol) => number; weights: number[]; defs: OddsTermDef[] } {
+  const defs = ODDS_TERMS.filter((t) => termIds.includes(t.id));
+  const feats = rows.map((r) => defs.map((d) => d.raw(r.p, asOf)));
+  const dims = defs.length;
+  const mean: number[] = [];
+  const sd: number[] = [];
+  for (let j = 0; j < dims; j++) {
+    const col = feats.map((f) => f[j]!);
+    const m = col.reduce((s, v) => s + v, 0) / Math.max(col.length, 1);
+    const varr = col.reduce((s, v) => s + (v - m) * (v - m), 0) / Math.max(col.length, 1);
+    mean.push(m);
+    sd.push(Math.sqrt(varr) > 1e-9 ? Math.sqrt(varr) : 1);
+  }
+  const z = feats.map((f) => f.map((v, j) => (v - mean[j]!) / sd[j]!));
+  const base = rows.reduce((s, r) => s + r.y, 0) / Math.max(rows.length, 1);
+  const w: number[] = new Array(dims + 1).fill(0);
+  w[0] = Math.log(Math.min(0.99, Math.max(0.01, base)) / (1 - Math.min(0.99, Math.max(0.01, base))));
+  const ITER = 500;
+  const LR = 0.1;
+  const L2 = 1.0;
+  for (let it = 0; it < ITER; it++) {
+    const grad: number[] = new Array(dims + 1).fill(0);
+    for (let i = 0; i < rows.length; i++) {
+      let s = w[0]!;
+      for (let j = 0; j < dims; j++) s += w[j + 1]! * z[i]![j]!;
+      const err = sigmoid(s) - rows[i]!.y;
+      grad[0] += err;
+      for (let j = 0; j < dims; j++) grad[j + 1] += err * z[i]![j]!;
+    }
+    const n = Math.max(rows.length, 1);
+    w[0] -= LR * (grad[0]! / n);
+    for (let j = 0; j < dims; j++) w[j + 1] -= LR * (grad[j + 1]! / n + (L2 * w[j + 1]!) / n);
+  }
+  const predict = (p: SnapshotProtocol): number => {
+    let s = w[0]!;
+    defs.forEach((d, j) => {
+      s += w[j + 1]! * ((d.raw(p, asOf) - mean[j]!) / sd[j]!);
+    });
+    return clipOdds(sigmoid(s));
+  };
+  return { predict, weights: w, defs };
+}
+
+/** The Brier score of one term configuration under one train/test scheme. */
+function oddsBrier(rows: OddsRow[], termIds: string[], asOf: string, scheme: 'fold10' | 'walkforward'): number {
+  let pairs: { train: OddsRow[]; test: OddsRow[] }[] = [];
+  if (scheme === 'fold10') {
+    const sorted = [...rows].sort((a, b) => (a.p.slug < b.p.slug ? -1 : 1));
+    for (let f = 0; f < 10; f++) {
+      const test = sorted.filter((_, i) => i % 10 === f);
+      const train = sorted.filter((_, i) => i % 10 !== f);
+      if (test.length > 0) pairs.push({ train, test });
+    }
+  } else {
+    pairs = walkForwardSplits(rows);
+  }
+  let sum = 0;
+  let n = 0;
+  for (const { train, test } of pairs) {
+    if (termIds.length === 0) {
+      const base = train.reduce((s, r) => s + r.y, 0) / Math.max(train.length, 1);
+      for (const r of test) {
+        sum += (base - r.y) * (base - r.y);
+        n++;
+      }
+    } else {
+      const predict = fitLogistic(train, termIds, asOf).predict;
+      for (const r of test) {
+        const d = predict(r.p) - r.y;
+        sum += d * d;
+        n++;
+      }
+    }
+  }
+  return n > 0 ? sum / n : 1;
+}
+
+/**
+ * Fit the token odds to the snapshot's own record and test every term twice. The record is
+ * every protocol in the snapshot; the outcome is whether the record carries a token. A term
+ * is kept only when it lowers the Brier score in both the ten-fold test and the walk-forward
+ * test by at least 0.001; a term that raises it in both is named must-not-help; anything else
+ * is tested and not kept. The odds this returns are the record's odds — of protocols standing
+ * in the record with these figures, the share that carry a token — never a forecast of
+ * whether or when any one protocol launches.
+ */
+export function fitTokenOdds(snapshot: Snapshot): { report: OddsReport; oddsBySlug: Map<string, number> } {
+  const asOf = snapshot.as_of;
+  const rows: OddsRow[] = snapshot.protocols.map((p) => ({ p, y: recordsToken(p) ? 1 : 0 }));
+  const base10 = oddsBrier(rows, [], asOf, 'fold10');
+  const baseWf = oddsBrier(rows, [], asOf, 'walkforward');
+  const terms: OddsTermRow[] = [];
+  const kept: string[] = [];
+  for (const def of ODDS_TERMS) {
+    const b10 = oddsBrier(rows, [def.id], asOf, 'fold10');
+    const bwf = oddsBrier(rows, [def.id], asOf, 'walkforward');
+    const helps = b10 <= base10 - 0.001 && bwf <= baseWf - 0.001;
+    const hurts = b10 >= base10 + 0.001 && bwf >= baseWf + 0.001;
+    const verdict: OddsTermRow['verdict'] = helps ? 'kept' : hurts ? 'must not help' : 'tested, not kept';
+    if (helps) kept.push(def.id);
+    terms.push({ id: def.id, name: def.name, describe: def.describe, brier_10fold: round4(b10), brier_walkforward: round4(bwf), verdict });
+  }
+  const brier10 = oddsBrier(rows, kept, asOf, 'fold10');
+  const brierWf = oddsBrier(rows, kept, asOf, 'walkforward');
+  const fitted = fitLogistic(rows, kept, asOf);
+  const oddsBySlug = new Map<string, number>();
+  for (const p of snapshot.protocols) oddsBySlug.set(p.slug, fitted.predict(p));
+  const coefficients: Record<string, number> = { base_rate: round4(rows.reduce((s, r) => s + r.y, 0) / Math.max(rows.length, 1)) };
+  fitted.defs.forEach((d, j) => {
+    coefficients[d.id] = round4(fitted.weights[j + 1]!);
+  });
+  return {
+    report: {
+      records: rows.length,
+      token_bearing: rows.reduce((s, r) => s + r.y, 0),
+      base_rate: round4(rows.reduce((s, r) => s + r.y, 0) / Math.max(rows.length, 1)),
+      brier_base_10fold: round4(base10),
+      brier_base_walkforward: round4(baseWf),
+      brier_10fold: round4(brier10),
+      brier_walkforward: round4(brierWf),
+      terms,
+      kept_terms: kept,
+      coefficients,
+    },
+    oddsBySlug,
+  };
 }
 
 // ---- The three comparable lenses ------------------------------------------------------------------
@@ -853,6 +1232,12 @@ export interface FarmEconomics {
   cost_pct_of_implied: number;
   verdict: FarmVerdict;
   verdict_reason: string;
+  /** Radar-6: the odds-weighted claim the plan farms toward, at the plan's own size. */
+  expected_claim_usd: number;
+  /** Radar-6: the plan's own hours — the step texts' minutes, summed. */
+  plan_hours: number;
+  /** Radar-6: (expected claim − plan cost) per plan hour, benchmarked on the method page. */
+  net_per_hour_usd: number;
 }
 
 /**
@@ -862,6 +1247,13 @@ export interface FarmEconomics {
  * on the universe alone, or when a weak signal meets one-or-two-peer evidence; farm when the
  * signal is 55 or better and the row's confidence across its three lenses is 45 or better;
  * thin for everything between.
+ *
+ * Radar-6 adds the hour figure without touching the verdict: the plan's time is the sum of
+ * its own steps' stated minutes (10 setup + 15 open + 10 second + 20 unwind once, 10 for the
+ * weekly habit and 10 for watching, per week of the hold), and the claim it farms toward is
+ * the row's odds-weighted implied value times the published 10% drop share times the plan's
+ * pro-rata share of the protocol (capital over TVL plus capital). NET/HOUR is that claim
+ * minus the plan's cost, over the plan's hours.
  */
 export function farmEconomics(
   p: SnapshotProtocol,
@@ -901,7 +1293,20 @@ export function farmEconomics(
     verdict = 'thin';
     reason = `the plan costs ${(pct * 100).toFixed(2)}% of the implied value, past the ${(MODEL.farm_cost_pct_max * 100).toFixed(1)}% line the radar farms under — the claim is too small for its gas`;
   }
-  return { capital_usd: capital, hold_days: hold, plan_cost_usd: cost, cost_pct_of_implied: round4(pct), verdict, verdict_reason: reason };
+  const planHours = (55 + 20 * weeks) / 60;
+  const expectedClaim = implied * MODEL.farm_drop_share * (capital / Math.max(p.tvl_usd + capital, 1));
+  const netPerHour = (expectedClaim - cost) / planHours;
+  return {
+    capital_usd: capital,
+    hold_days: hold,
+    plan_cost_usd: cost,
+    cost_pct_of_implied: round4(pct),
+    verdict,
+    verdict_reason: reason,
+    expected_claim_usd: round2(expectedClaim),
+    plan_hours: round2(planHours),
+    net_per_hour_usd: round2(netPerHour),
+  };
 }
 
 // ---- The board -------------------------------------------------------------------------------------
@@ -939,6 +1344,10 @@ export interface BoardRow {
     gross_value_usd: number;
     /** The product discount applied to the gross value: 1 when the row stands alone. */
     product_haircut: number;
+    /** Radar-6: the value if a token launches — gross value times the product discount. */
+    value_if_launches_usd: number;
+    /** Radar-6: the record's token odds for this protocol, from the fitted odds model. */
+    token_odds: number;
     peer_multiple: number;
     peer_multiple_p25: number;
     peer_multiple_p75: number;
@@ -995,9 +1404,13 @@ export interface RadarData {
     aggregate_implied_usd: number;
     global_multiple: number;
     avg_distinct_peers: number;
+    median_token_odds: number;
+    median_net_per_hour_usd: number;
     farm_verdicts: { farm: number; thin: number; skip: number };
   };
   validation: Validation;
+  odds: OddsReport;
+  integrity: IntegrityReport;
   categories: { category: string; peers: number; multiple: number; multiple_p25: number; multiple_p75: number; evidence: Evidence }[];
   rows: BoardRow[];
   live: LiveRow[];
@@ -1066,15 +1479,45 @@ function boardCandidates(snapshot: Snapshot): SnapshotProtocol[] {
   return [...chosen.values()];
 }
 
+/** Everything one snapshot analysis computes once and both builders share. */
+interface Analysis {
+  peers: PricedPeer[];
+  validation: Validation;
+  table: ReturnType<typeof categoryMultiples>;
+  odds: OddsReport;
+  oddsBySlug: Map<string, number>;
+}
+
+const analysisCache = new WeakMap<Snapshot, Analysis>();
+
+/**
+ * Run the snapshot's analysis once — priced peers, the two-test contest, the category table
+ * and the odds fit — and share it between the board builder and the radar builder. Every part
+ * is a deterministic function of the snapshot, so sharing changes no figure, only the runtime.
+ */
+function analyze(snapshot: Snapshot): Analysis {
+  const cached = analysisCache.get(snapshot);
+  if (cached !== undefined) return cached;
+  const peers = pricedPeers(snapshot);
+  const oddsFit = fitTokenOdds(snapshot);
+  const analysis: Analysis = {
+    peers,
+    validation: runValidation(peers),
+    table: categoryMultiples(peers),
+    odds: oddsFit.report,
+    oddsBySlug: oddsFit.oddsBySlug,
+  };
+  analysisCache.set(snapshot, analysis);
+  return analysis;
+}
+
 /** The board, strongest first: fitted price, refit ranges, lenses, comps, netted farm plans. */
 export function buildBoard(snapshot: Snapshot): BoardRow[] {
-  const peers = pricedPeers(snapshot);
-  const validation = runValidation(peers);
+  const { peers, validation, table, oddsBySlug } = analyze(snapshot);
   const winner = CANDIDATES.find((c) => c.id === validation.winner)!;
   const predict = winner.fit(peers);
-  const table = categoryMultiples(peers);
   const candidates = boardCandidates(snapshot);
-  const ranges = bootstrapRanges(peers, validation.winner, candidates, snapshot.as_of, (p, value) => value * (productInfo(p)?.haircut ?? 1));
+  const ranges = bootstrapRanges(peers, validation.winner, candidates, snapshot.as_of, (p, value) => value * (productInfo(p)?.haircut ?? 1) * round4(oddsBySlug.get(p.slug) ?? 0));
   const logTvls = candidates.map((p) => Math.log10(Math.max(p.tvl_usd, 1)));
   const logMin = Math.min(...logTvls);
   const logMax = Math.max(...logTvls);
@@ -1083,10 +1526,17 @@ export function buildBoard(snapshot: Snapshot): BoardRow[] {
     const adj = adjustmentsFor(p, snapshot.as_of);
     const product = productInfo(p);
     const haircut = product?.haircut ?? 1;
+    // The odds a row is priced with are the odds it publishes: boardIssue re-derives the
+    // implied value from the printed (four-decimal) token odds, so the price is computed
+    // from that same rounded figure. Pricing from the fit's full-precision odds instead
+    // would break the printed identity by launch value x the rounding gap on any large row.
+    const odds = round4(oddsBySlug.get(p.slug) ?? 0);
     // The fitted model prices the business the TVL describes; a product of a traded token is
-    // then cut to the share of that value its own token could claim, and the row prints both.
+    // then cut to the share of that value its own token could claim; radar-6 then weights the
+    // result by the record's token odds. The row prints every step: gross, launch value, odds.
     const gross = Math.max(1, Math.round(predict(p, adj)));
-    const implied = Math.max(1, Math.round(gross * haircut));
+    const launchValue = Math.max(1, Math.round(gross * haircut));
+    const implied = Math.max(1, Math.round(launchValue * odds));
     const lens = lensesFor(p, adj, peers, table.global);
     const lensValues = [lens.category.implied_usd, lens.chain.implied_usd, lens.scale.implied_usd];
     // The lenses cross-examine the business, so their spread is read against the gross value:
@@ -1112,6 +1562,8 @@ export function buildBoard(snapshot: Snapshot): BoardRow[] {
       product,
       gross,
       haircut,
+      launchValue,
+      odds,
       implied,
       low,
       high,
@@ -1157,6 +1609,8 @@ export function buildBoard(snapshot: Snapshot): BoardRow[] {
       fitted_model: validation.winner,
       gross_value_usd: s.gross,
       product_haircut: s.haircut,
+      value_if_launches_usd: s.launchValue,
+      token_odds: s.odds,
       peer_multiple: round4(s.peer.multiple),
       peer_multiple_p25: round4(s.peer.p25),
       peer_multiple_p75: round4(s.peer.p75),
@@ -1183,6 +1637,129 @@ export function buildBoard(snapshot: Snapshot): BoardRow[] {
   }));
 }
 
+// ---- The integrity strip (radar-6) ---------------------------------------------------------------
+
+/** One snapshot field's completeness over the whole record. */
+export interface IntegrityField {
+  field: string;
+  present: number;
+  missing_pct: number;
+}
+
+/** One published integrity check: what was verified, whether it held, and the figures. */
+export interface IntegrityCheck {
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
+/**
+ * The integrity strip: the data-quality facts and self-checks behind every score on the
+ * board — field completeness over the whole snapshot, what the board rows themselves are
+ * missing, how much of the record the priced peers cover, how stale the record is, and the
+ * checks the board must pass before it may publish. Every figure is computed from the
+ * snapshot and the finished board; nothing here is asserted.
+ */
+export interface IntegrityReport {
+  fields: IntegrityField[];
+  board_missing: { category_pct: number; change_7d_pct: number; listed_at_pct: number; no_chains_pct: number };
+  cap_coverage_pct: number;
+  growth_coverage_pct: number;
+  median_age_days: number;
+  listed_within_90d_pct: number;
+  newest_listed_at: string | null;
+  oldest_listed_at: string | null;
+  checks: IntegrityCheck[];
+}
+
+function buildIntegrity(
+  snapshot: Snapshot,
+  board: BoardRow[],
+  counts: { peersPriced: number; launched: number },
+  publishedAggregate: number,
+): IntegrityReport {
+  const all = snapshot.protocols;
+  const n = Math.max(all.length, 1);
+  const fieldDefs: { field: string; present: (p: SnapshotProtocol) => boolean }[] = [
+    { field: 'slug', present: (p) => typeof p.slug === 'string' && p.slug.length > 0 },
+    { field: 'name', present: (p) => typeof p.name === 'string' && p.name.length > 0 },
+    { field: 'category', present: (p) => p.category !== null },
+    { field: 'chains', present: (p) => p.chains.length > 0 },
+    { field: 'tvl_usd', present: (p) => typeof p.tvl_usd === 'number' && Number.isFinite(p.tvl_usd) },
+    { field: 'change_7d', present: (p) => p.change_7d !== null },
+    { field: 'mcap_usd', present: (p) => p.mcap_usd !== null },
+    { field: 'listed_at', present: (p) => p.listed_at !== null },
+    { field: 'gecko_id', present: (p) => p.gecko_id !== null },
+    { field: 'symbol', present: (p) => p.symbol !== null },
+  ];
+  const fields = fieldDefs.map((d) => {
+    const present = all.filter(d.present).length;
+    return { field: d.field, present, missing_pct: round2((100 * (all.length - present)) / n) };
+  });
+  const bn = Math.max(board.length, 1);
+  const pct = (count: number): number => round2((100 * count) / bn);
+  const ages = all
+    .map((p) => ageDays(snapshot.as_of, p.listed_at))
+    .filter((a): a is number => a !== null)
+    .sort((a, b) => a - b);
+  const listedDates = all.map((p) => p.listed_at).filter((d): d is string => d !== null).sort();
+  const aggregate = board.reduce((s, r) => s + r.implied_value_usd, 0);
+  const byRank = [...board].sort((a, b) => a.rank - b.rank);
+  const checks: IntegrityCheck[] = [
+    {
+      label: 'Watchlist covered',
+      ok: board.filter((r) => r.watchlist).length === snapshot.watchlist.length,
+      detail: `${board.filter((r) => r.watchlist).length} of ${snapshot.watchlist.length} watchlist protocols are on the board`,
+    },
+    {
+      label: 'Ranks are 1..N with no gaps',
+      ok: byRank.every((r, i) => r.rank === i + 1),
+      detail: `${board.length} rows ranked`,
+    },
+    {
+      label: 'Implied value never rises as rank falls',
+      ok: byRank.every((r, i) => i === 0 || byRank[i - 1]!.implied_value_usd >= r.implied_value_usd),
+      detail: 'the board is sorted by the figure it prints',
+    },
+    {
+      label: 'Aggregate equals the sum of the rows',
+      ok: publishedAggregate === aggregate,
+      detail: `aggregate implied $${aggregate.toLocaleString('en-US')} across ${board.length} rows`,
+    },
+    {
+      label: 'Board plus launched equals the snapshot',
+      ok: board.length + counts.launched === all.length,
+      detail: `${board.length} ranked + ${counts.launched} already token-bearing = ${all.length} protocols`,
+    },
+    {
+      label: 'Every printed range holds its value',
+      ok: board.every((r) => r.implied_low_usd <= r.implied_value_usd && r.implied_value_usd <= r.implied_high_usd),
+      detail: 'each row’s implied value sits inside its own refit band',
+    },
+    {
+      label: 'Every farm plan is fully written',
+      ok: board.every((r) => r.farm_steps.length >= 3 && r.farm_steps.length <= 12 && r.farm_steps.every((s) => { const t = s.trim(); return t.length >= 20 && t.length <= 600; })),
+      detail: '3–12 steps per plan, each 20–600 characters',
+    },
+  ];
+  return {
+    fields,
+    board_missing: {
+      category_pct: pct(board.filter((r) => r.category === null).length),
+      change_7d_pct: pct(board.filter((r) => r.change_7d === null).length),
+      listed_at_pct: pct(board.filter((r) => r.listed_at === null).length),
+      no_chains_pct: pct(board.filter((r) => r.chains.length === 0).length),
+    },
+    cap_coverage_pct: round2((100 * counts.peersPriced) / Math.max(counts.launched, 1)),
+    growth_coverage_pct: round2((100 * all.filter((p) => p.change_7d !== null).length) / n),
+    median_age_days: ages.length > 0 ? Math.round(median(ages)) : 0,
+    listed_within_90d_pct: ages.length > 0 ? round2((100 * ages.filter((a) => a <= 90).length) / ages.length) : 0,
+    newest_listed_at: listedDates.length > 0 ? listedDates[listedDates.length - 1]! : null,
+    oldest_listed_at: listedDates.length > 0 ? listedDates[0]! : null,
+    checks,
+  };
+}
+
 /** Every token-bearing protocol, by market cap: the full comparable universe, not a sample. */
 export function liveRows(snapshot: Snapshot): LiveRow[] {
   return snapshot.protocols
@@ -1203,13 +1780,12 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
 /** Everything the entry hands in: the board for board.json and the data the dashboard renders. */
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
   const board = buildBoard(snapshot);
-  const peers = pricedPeers(snapshot);
-  const validation = runValidation(peers);
-  const table = categoryMultiples(peers);
+  const { peers, validation, table, odds } = analyze(snapshot);
   const live = liveRows(snapshot);
   const preToken = snapshot.protocols.filter((p) => !recordsToken(p)).length;
   const verdicts = { farm: 0, thin: 0, skip: 0 };
   for (const r of board) verdicts[r.farm.verdict]++;
+  const aggregateImplied = board.reduce((sum, r) => sum + r.implied_value_usd, 0);
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -1225,12 +1801,16 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       products_size: board.filter((r) => r.product_reason !== null).length,
       token_bearing: snapshot.protocols.length - preToken,
       peers_priced: peers.length,
-      aggregate_implied_usd: board.reduce((sum, r) => sum + r.implied_value_usd, 0),
+      aggregate_implied_usd: aggregateImplied,
       global_multiple: round4(table.global),
       avg_distinct_peers: round2(board.reduce((sum, r) => sum + r.model.distinct_peers, 0) / Math.max(board.length, 1)),
+      median_token_odds: round4(median(board.map((r) => r.model.token_odds))),
+      median_net_per_hour_usd: round2(median(board.map((r) => r.farm.net_per_hour_usd))),
       farm_verdicts: verdicts,
     },
     validation,
+    odds,
+    integrity: buildIntegrity(snapshot, board, { peersPriced: peers.length, launched: live.length }, aggregateImplied),
     categories: [...table.byCategory.values()]
       .map((c) => ({
         category: c.category,
@@ -1275,6 +1855,8 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
     if (r.rank_low > r.rank || r.rank_high < r.rank) return `${r.slug} has a rank range ${r.rank_low} to ${r.rank_high} that does not hold its rank ${r.rank}`;
     if (r.confidence < 1 || r.confidence > 100) return `${r.slug} has confidence ${r.confidence}`;
     if (r.comps.category.length === 0 && r.model.peer_count > 0) return `${r.slug} names no category comparables behind ${r.model.peer_count} peers`;
+    if (r.model.token_odds < MODEL.odds_clip_lo - 1e-9 || r.model.token_odds > MODEL.odds_clip_hi + 1e-9) return `${r.slug} has token odds ${r.model.token_odds} outside the published clip`;
+    if (Math.abs(r.model.value_if_launches_usd * r.model.token_odds - r.implied_value_usd) > 2) return `${r.slug} has implied value ${r.implied_value_usd} that is not its launch value times its token odds`;
     if (!['farm', 'thin', 'skip'].includes(r.farm.verdict)) return `${r.slug} has farm verdict ${r.farm.verdict}`;
     if (r.farm_steps.length < 3 || r.farm_steps.length > 12) return `${r.slug} has ${r.farm_steps.length} farm steps`;
     for (const s of r.farm_steps) {
@@ -1282,6 +1864,14 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
       if (t.length < 20 || t.length > 600) return `${r.slug} has a farm step of ${t.length} characters`;
     }
   }
+  const integrity = buildIntegrity(
+    snapshot,
+    board,
+    { peersPriced: pricedPeers(snapshot).length, launched: snapshot.protocols.filter((p) => recordsToken(p)).length },
+    board.reduce((sum, r) => sum + r.implied_value_usd, 0),
+  );
+  const failed = integrity.checks.find((c) => !c.ok);
+  if (failed !== undefined) return `the integrity strip's check failed: ${failed.label} (${failed.detail})`;
   return null;
 }
 

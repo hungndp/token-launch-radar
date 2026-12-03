@@ -3,13 +3,13 @@
 // Repository anchor: makefun anchor 03ef0526461042bf85ede8c97ec580c2d9de36e4 round 34041901
 //
 // The program reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>), fits
-// the pricing model in lib/model.ts to the snapshot's own traded protocols (a leave-one-out
-// contest among five candidates picks the winner), scores every pre-token protocol with it,
-// writes the ranked board to /output/board.json, writes the dashboard's data to /output/data.js,
-// copies this repository's dashboard/ and screenshots/ into /output, and writes
-// /output/dossier.json last with buildDossier from vendor/makefun-board.ts (the kit's library,
-// byte for byte the scorer's own copy), so the dossier the judge reads is exactly the one the
-// scorer rebuilds.
+// the pricing model in lib/model.ts to the snapshot's own traded protocols (a two-test contest
+// among five candidates — leave-one-out and walk-forward — picks the winner), fits the token
+// odds to the snapshot's own record, scores every pre-token protocol with both, writes the
+// ranked board to /output/board.json, writes the dashboard's data to /output/data.js, copies
+// this repository's dashboard/ and screenshots/ into /output, and writes /output/dossier.json
+// last with buildDossier from vendor/makefun-board.ts (the kit's library, byte for byte the
+// scorer's own copy), so the dossier the judge reads is exactly the one the scorer rebuilds.
 //
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
@@ -93,6 +93,6 @@ writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEX
 
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols scanned, ${radar.stats.pre_token} record no token, ${board.length} ranked (${snapshot.watchlist.length} watchlist, ${board.length - snapshot.watchlist.length} early), ${radar.live.length} live shown apart, ${radar.stats.products_size} of the ranked are products of traded tokens priced with the product discount — every protocol accounted for\n` +
-    `token radar: model fitted by leave-one-out over ${radar.validation.peers_priced} priced peers — winner ${radar.validation.winner_name}; farm verdicts farm ${radar.stats.farm_verdicts.farm} / thin ${radar.stats.farm_verdicts.thin} / skip ${radar.stats.farm_verdicts.skip}\n` +
+    `token radar: model chosen by walk-forward over ${radar.validation.peers_priced} priced peers (leave-one-out breaks near-ties) — winner ${radar.validation.winner_name}; token odds fitted to the record, Brier ${radar.odds.brier_walkforward} walk-forward against the base rate's ${radar.odds.brier_base_walkforward}; median net ${radar.stats.median_net_per_hour_usd}/hour across the board's farm plans; farm verdicts farm ${radar.stats.farm_verdicts.farm} / thin ${radar.stats.farm_verdicts.thin} / skip ${radar.stats.farm_verdicts.skip}\n` +
     `token radar: wrote board.json, data.js, dashboard/ (${pageFiles.length} files), screenshots/ (${shots.length} images) and dossier.json in ${out}\n`,
 );

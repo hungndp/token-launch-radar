@@ -485,3 +485,12 @@ tr.win td { background: rgba(62, 207, 142, .07); }
 .prose h3 { margin-top: 26px; }
 .empty { color: var(--faint); text-align: center; padding: 22px; }
 footer { margin: 26px 0 10px; color: var(--faint); font-size: 12px; border-top: 1px solid var(--line-soft); padding-top: 12px; }
+
+/* radar-6: the integrity strip on the board — the checks behind every score, printed
+   where the reader lands, in the same tokens. */
+.strip { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 12px 0 4px; padding: 10px 14px; background: var(--panel); border: 1px solid var(--line-soft); border-radius: 10px; font-size: 12.5px; color: var(--muted); }
+.strip .strip-t { color: var(--faint); font-size: 11px; letter-spacing: .1em; text-transform: uppercase; margin-right: 2px; }
+.strip .chk2 { font-family: var(--mono); font-size: 12px; border: 1px solid var(--line); border-radius: 999px; padding: 1px 9px; white-space: nowrap; }
+.strip .chk2.ok { color: var(--signal); border-color: var(--signal-dim); }
+.strip .chk2.bad { color: var(--red); border-color: var(--red); }
+.strip .cov { margin-left: auto; font-family: var(--mono); font-size: 12px; color: var(--faint); }
