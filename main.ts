@@ -11,6 +11,12 @@
 // last with buildDossier from vendor/makefun-board.ts (the kit's library, byte for byte the
 // scorer's own copy), so the dossier the judge reads is exactly the one the scorer rebuilds.
 //
+// Radar-7: the printed ranges are the winner's leave-one-out residual calibration (q80 of the
+// absolute log10 error per TVL band), audited under both tests; the token odds are fitted on
+// resolved outcomes only (listed at least 730 days) by forward selection, with a
+// no-extrapolation clamp at predict time; farm plans are ten steps, deposit-sized, and their
+// verdicts follow the net itself.
+//
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
 
@@ -93,6 +99,6 @@ writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEX
 
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols scanned, ${radar.stats.pre_token} record no token, ${board.length} ranked (${snapshot.watchlist.length} watchlist, ${board.length - snapshot.watchlist.length} early), ${radar.live.length} live shown apart, ${radar.stats.products_size} of the ranked are products of traded tokens priced with the product discount — every protocol accounted for\n` +
-    `token radar: model chosen by walk-forward over ${radar.validation.peers_priced} priced peers (leave-one-out breaks near-ties) — winner ${radar.validation.winner_name}; token odds fitted to the record, Brier ${radar.odds.brier_walkforward} walk-forward against the base rate's ${radar.odds.brier_base_walkforward}; median net ${radar.stats.median_net_per_hour_usd}/hour across the board's farm plans; farm verdicts farm ${radar.stats.farm_verdicts.farm} / thin ${radar.stats.farm_verdicts.thin} / skip ${radar.stats.farm_verdicts.skip}\n` +
+    `token radar: model chosen by walk-forward over ${radar.validation.peers_priced} priced peers (leave-one-out breaks near-ties) — winner ${radar.validation.winner_name}; token odds fitted on ${radar.odds.fit_records} mature protocols, Brier ${radar.odds.brier_walkforward} walk-forward against the base rate's ${radar.odds.brier_base_walkforward} (whole record: ${radar.odds.brier_walkforward_all} vs ${radar.odds.brier_base_walkforward_all}); range audit ${radar.validation.range_honesty.loo.inside_pct}% leave-one-out / ${radar.validation.range_honesty.walk_forward.inside_pct}% walk-forward vs 80% claimed; median net ${radar.stats.median_net_per_hour_usd}/hour across the board's farm plans; farm verdicts farm ${radar.stats.farm_verdicts.farm} / thin ${radar.stats.farm_verdicts.thin} / skip ${radar.stats.farm_verdicts.skip}\n` +
     `token radar: wrote board.json, data.js, dashboard/ (${pageFiles.length} files), screenshots/ (${shots.length} images) and dossier.json in ${out}\n`,
 );

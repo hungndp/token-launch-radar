@@ -1,4 +1,4 @@
-// The token radar's model (radar-6): one sealed snapshot of the protocol universe in, one ranked
+// The token radar's model (radar-7): one sealed snapshot of the protocol universe in, one ranked
 // board of pre-token protocols out — and this time the pricing model is not asserted, it is
 // FITTED to the snapshot's own traded protocols and TESTED out of sample before it prices a
 // single launch.
@@ -22,11 +22,15 @@
 //     curve       a log-log size curve on adjustment-divided ratios x adjustments
 //     curve-cat   the size curve plus shrunk per-category offsets x adjustments
 //
-// The winner is then refit 200 times on bootstrap resamples of the peer set (a fixed-seed
-// generator, so the two grading runs write the same bytes), and every board row carries the
-// range those refits support: the 10th–90th percentile of its implied value and the
-// 5th–95th percentile of its rank. A point estimate with no range was radar-3's honesty layer;
-// a range measured from refits is radar-4's.
+// The winner is then audited against its own mistakes: each priced peer is refit without
+// itself, the winner predicts the peer it never saw, and the q80 of the absolute log10 errors
+// — per TVL band, so the width follows where the model is actually wrong — sets the range
+// every board row prints: point estimate ×/÷ 10^q80, wide where the model misses by 3–4x,
+// narrow where it lands close. A point estimate with no range was radar-3's honesty layer;
+// a range measured from the model's own held-out errors is radar-7's. The same calibration
+// is re-run inside both out-of-sample tests, and the audit prints the share of held-out
+// peers whose recorded cap falls inside the band it would have printed, against the 80%
+// the band claims.
 //
 // Around the fitted price, each row is cross-examined by three independent comparable lenses —
 // its category's peers, the traded protocols on its main chain, and the traded protocols at its
@@ -84,6 +88,37 @@
 // And the dashboard carries an integrity strip: the snapshot's coverage, staleness and
 // missing-field rates, and the checks the board's own totals must pass, computed from the
 // snapshot at build time and printed where the reader can see them.
+//
+// Radar-7 fixes the three seams radar-6's own pages confessed.
+//
+// First, the RANGES. Radar-6 printed p10–p90 bands from bootstrap parameter wobble (median
+// log10 half-width 0.094) while its held-out error was 0.55 — 5.8x too narrow — and its
+// method page audited the failure in print: held-out caps fell inside the band 10.94%
+// (leave-one-out) and 13.89% (walk-forward) of the time against the 80% claimed. Radar-7
+// builds every band from the leave-one-out residual distribution instead: the q80 of the
+// absolute log10 error per TVL band, so a row's range is point ×/÷ 10^q80 — about ×/÷8–12
+// where the model actually misses — and the audit keeps printing both tests against the
+// same 80% claim. The bootstrap refits are gone; the rank range is the rank the row's low
+// and high values would take among the board's own point estimates.
+//
+// Second, the ODDS. Radar-6 fitted its token odds on all 758 protocols, outcome \"has a token
+// now\" — but a young protocol that has not launched yet is coded identically to one that
+// never will, so the age term mostly measured time-to-launch and the growth term's negative
+// weight was youth's shadow (young token-less protocols average +44.4% seven-day growth
+// against −4.6% for token-bearing; among mature protocols the gap is nil). Radar-7 fits on
+// resolved outcomes only — protocols listed at least 730 days (n=309, 67.3% token-bearing)
+// — and tests a shrunk category term beside the old four (a category's token-bearing share
+// spans 13% for Risk Curators to 79% for Lending). The growth term is re-tested under the
+// mature fit: if its sign flips or it fails both tests, it drops and the term table says so.
+//
+// Third, the FARM verdicts. Radar-6 farmed 8 rows whose NET/HOUR was negative — the verdict
+// compared the plan's cost to the whole implied value while the farmer's actual claim was
+// cents on a fixed $250 position. Radar-7 sizes the plan's capital as 0.02% of the
+// protocol's TVL, writes ten steps with per-step cost and time and a numeric exit rule
+// (withdraw if TVL prints 17% under the snapshot's figure on two weekly checks), and takes
+// the verdict from the net itself: farm only when the plan nets at least $25 an hour,
+// thin when it covers its gas, skip otherwise — so no row wears FARM beside a negative
+// NET/HOUR.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -109,7 +144,7 @@ export interface Snapshot {
 }
 
 /** The model's version label, stated on the dashboard. */
-export const MODEL_VERSION = 'radar-6';
+export const MODEL_VERSION = 'radar-7';
 
 /** The model's constants, stated on the dashboard so the claim can be re-run by hand. */
 export const MODEL = {
@@ -127,11 +162,8 @@ export const MODEL = {
   winsor_quantile: 0.9,
   multiple_cap: 3,
   curve_offset_cap_log10: 0.5,
-  bootstrap_reps: 200,
-  bootstrap_seed: 0x9e3779b9,
   scale_band: 3,
   lens_disagree_spread: 1.5,
-  farm_cost_pct_max: 0.005,
   // The product discounts: the share of the fitted curve's value a token issued by a product
   // of an already-traded token could claim. The parked assets belong to the parent token's
   // holders; what is left for a new token is the product's own economics — thinnest for an
@@ -150,6 +182,12 @@ export const MODEL = {
   // risk-free rate the tied-up capital is compared with on the method page.
   odds_clip_lo: 0.02,
   odds_clip_hi: 0.98,
+  // Radar-7: the odds fit on resolved outcomes only — protocols listed at least this many
+  // days — and a farm plan's capital is this share of the protocol's TVL (at least $50),
+  // so the claim a plan farms toward scales with the room it farms in.
+  odds_mature_days: 730,
+  farm_capital_pct: 0.0002,
+  farm_capital_min_usd: 50,
   farm_drop_share: 0.1,
   hourly_floor_usd: 25,
   t_bill_pct: 4.5,
@@ -511,12 +549,30 @@ export interface WalkForward {
   winner_name: string;
 }
 
+/** One TVL band of the residual calibration: the q80 of the absolute log10 error among the priced peers whose TVL falls in it. */
+export interface ResidualBand {
+  band: 'small' | 'mid' | 'large';
+  tvl_min: number;
+  tvl_max: number;
+  peers: number;
+  q80_abs_log_err: number;
+  median_abs_log_err: number;
+}
+
+/** The residual calibration whole: per-band q80s plus the overall figures, for the audit to print. */
+export interface ResidualCalibration {
+  bands: ResidualBand[];
+  overall_q80_abs_log_err: number;
+  overall_median_abs_log_err: number;
+}
+
 /** The range audit: how often a held-out peer's real cap lands inside the printed band. */
 export interface RangeHonesty {
   band: string;
   target_pct: number;
   loo: { peers_tested: number; inside_pct: number };
   walk_forward: { peers_tested: number; inside_pct: number };
+  calibration: ResidualCalibration;
 }
 
 /** The whole contest: both tests' cards, the winner, its coefficients and the range audit. */
@@ -601,43 +657,67 @@ export function runWalkForward(peers: PricedPeer[]): WalkForward {
   };
 }
 
-/** A deterministic PRNG (mulberry32): the bootstrap must write the same bytes on both runs. */
-function mulberry32(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
+/**
+ * The residual calibration for the winning candidate: each priced peer is refit without
+ * itself and asked to predict the peer it never saw; the q80 of the absolute log10 error,
+ * per TVL tertile, is the honest width of the range the board prints for a row of that
+ * size. A band built from where the model is actually wrong — not from how much its
+ * parameters wobble under resampling — is the only band that can pass its own audit.
+ */
+export function residualCalibration(peers: PricedPeer[], winnerId: string): ResidualCalibration {
+  const candidate = CANDIDATES.find((c) => c.id === winnerId)!;
+  const errs = peers.map((held, i) => {
+    const train = peers.filter((_, j) => j !== i);
+    const pred = candidate.fit(train)(held.p, held.adj);
+    return { tvl: held.p.tvl_usd, err: Math.abs(Math.log10(pred) - Math.log10(held.p.mcap_usd!)) };
+  });
+  const overallQ80 = round4(quantile(errs.map((e) => e.err), 0.8));
+  const overallMedian = round4(quantile(errs.map((e) => e.err), 0.5));
+  const sorted = [...errs].sort((a, b) => a.tvl - b.tvl);
+  const n = sorted.length;
+  const groups = [sorted.slice(0, Math.ceil(n / 3)), sorted.slice(Math.ceil(n / 3), Math.ceil((2 * n) / 3)), sorted.slice(Math.ceil((2 * n) / 3))];
+  const names: ('small' | 'mid' | 'large')[] = ['small', 'mid', 'large'];
+  const bands: ResidualBand[] = groups.map((group, gi) => {
+    if (group.length === 0) {
+      return { band: names[gi]!, tvl_min: 0, tvl_max: 0, peers: 0, q80_abs_log_err: overallQ80, median_abs_log_err: overallMedian };
+    }
+    return {
+      band: names[gi]!,
+      tvl_min: group[0]!.tvl,
+      tvl_max: group[group.length - 1]!.tvl,
+      peers: group.length,
+      q80_abs_log_err: round4(quantile(group.map((g) => g.err), 0.8)),
+      median_abs_log_err: round4(quantile(group.map((g) => g.err), 0.5)),
+    };
+  });
+  return { bands, overall_q80_abs_log_err: overallQ80, overall_median_abs_log_err: overallMedian };
 }
 
-/** The refits the range audit runs per held-out peer: fewer than the board's 200, seeded apart. */
-const HONESTY_REPS = 40;
-const HONESTY_SEED = 0x51ab3f77;
+/** Which residual band a TVL falls in: the band whose TVL range holds it, nearest band at the edges. */
+export function bandFor(calibration: ResidualCalibration, tvl: number): ResidualBand {
+  for (const b of calibration.bands) if (b.peers > 0 && tvl >= b.tvl_min && tvl <= b.tvl_max) return b;
+  return tvl < calibration.bands[0]!.tvl_min ? calibration.bands[0]! : calibration.bands[calibration.bands.length - 1]!;
+}
 
 /**
- * The range audit for the winning candidate: for each held-out peer, refit the winner on
- * bootstrap resamples of the remaining peers and read the p10–p90 it would print for the
- * held-out peer; the audit is the share of held-out peers whose recorded cap falls inside
- * that band. Run under both tests — leave-one-out (train = all other peers) and walk-forward
- * (train = the earlier windows) — against the 80% the band's width claims.
+ * The range audit for the winning candidate, against the band the board actually prints:
+ * for each held-out peer, calibrate the band on its training set alone (leave-one-out
+ * residuals inside the train set, so the held-out peer never sizes its own band), price
+ * the peer from the winner fitted on that train set, and check whether the recorded cap
+ * falls inside point ×/÷ 10^q80 of the peer's TVL band. Run under both tests —
+ * leave-one-out (train = all other peers) and walk-forward (train = the earlier windows) —
+ * against the 80% the band's width claims.
  */
 function rangeHonesty(peers: PricedPeer[], winnerId: string): RangeHonesty {
   const candidate = CANDIDATES.find((c) => c.id === winnerId)!;
   const audit = (pairs: { train: PricedPeer[]; held: PricedPeer }[]): { peers_tested: number; inside_pct: number } => {
     let inside = 0;
     for (const { train, held } of pairs) {
-      const rand = mulberry32(HONESTY_SEED);
-      const values: number[] = [];
-      for (let rep = 0; rep < HONESTY_REPS; rep++) {
-        const sample: PricedPeer[] = [];
-        for (let i = 0; i < train.length; i++) sample.push(train[Math.floor(rand() * train.length)]!);
-        values.push(candidate.fit(sample)(held.p, held.adj));
-      }
-      const lo = quantile(values, 0.1);
-      const hi = quantile(values, 0.9);
+      const calibration = residualCalibration(train, winnerId);
+      const point = candidate.fit(train)(held.p, held.adj);
+      const half = bandFor(calibration, held.p.tvl_usd).q80_abs_log_err;
+      const lo = point / Math.pow(10, half);
+      const hi = point * Math.pow(10, half);
       if (held.p.mcap_usd! >= lo && held.p.mcap_usd! <= hi) inside++;
     }
     return { peers_tested: pairs.length, inside_pct: pairs.length > 0 ? round2((100 * inside) / pairs.length) : 0 };
@@ -645,10 +725,11 @@ function rangeHonesty(peers: PricedPeer[], winnerId: string): RangeHonesty {
   const looPairs = peers.map((held, i) => ({ train: peers.filter((_, j) => j !== i), held }));
   const wfPairs = walkForwardSplits(peers).flatMap((s) => s.test.map((held) => ({ train: s.train, held })));
   return {
-    band: `p10–p90 of ${HONESTY_REPS} seeded refits`,
+    band: 'point ×/÷ 10^q80 of the leave-one-out |log10 error|, per TVL band',
     target_pct: 80,
     loo: audit(looPairs),
     walk_forward: audit(wfPairs),
+    calibration: residualCalibration(peers, winnerId),
   };
 }
 
@@ -683,43 +764,7 @@ export function runValidation(peers: PricedPeer[]): Validation {
   };
 }
 
-/**
- * Refit the winning candidate on bootstrap resamples of the peer set and re-price every board
- * candidate: per protocol, the refits' implied values and ranks, for the published ranges.
- * The optional transform is applied to each refit's price before values and ranks are read —
- * the board passes its product discount and its token odds, so a row's range and rank range
- * describe the odds-weighted figure it actually prints, not the curve's undiscounted read.
- */
-export function bootstrapRanges(
-  peers: PricedPeer[],
-  winnerId: string,
-  targets: SnapshotProtocol[],
-  asOf: string,
-  transform?: (p: SnapshotProtocol, value: number) => number,
-): Map<string, { values: number[]; ranks: number[] }> {
-  const candidate = CANDIDATES.find((c) => c.id === winnerId)!;
-  const rand = mulberry32(MODEL.bootstrap_seed);
-  const adjs = new Map(targets.map((p) => [p.slug, adjustmentsFor(p, asOf)]));
-  const collected = new Map<string, { values: number[]; ranks: number[] }>(targets.map((p) => [p.slug, { values: [], ranks: [] }]));
-  for (let rep = 0; rep < MODEL.bootstrap_reps; rep++) {
-    const sample: PricedPeer[] = [];
-    for (let i = 0; i < peers.length; i++) sample.push(peers[Math.floor(rand() * peers.length)]!);
-    const predict = candidate.fit(sample);
-    const scored = targets.map((p) => {
-      const raw = predict(p, adjs.get(p.slug)!);
-      return { slug: p.slug, value: transform === undefined ? raw : transform(p, raw) };
-    });
-    scored.sort((x, y) => y.value - x.value || (x.slug < y.slug ? -1 : 1));
-    scored.forEach((s, i) => {
-      const cell = collected.get(s.slug)!;
-      cell.values.push(s.value);
-      cell.ranks.push(i + 1);
-    });
-  }
-  return collected;
-}
-
-// ---- The token-odds term (radar-6) ------------------------------------------------------------------
+// ---- The token-odds term (radar-7) ------------------------------------------------------------------
 
 /** One candidate term of the odds model: a name, what it reads, and the feature it contributes. */
 export interface OddsTermDef {
@@ -762,6 +807,12 @@ export const ODDS_TERMS: OddsTermDef[] = [
       return Math.min(MODEL.momentum_cap_pct, Math.max(MODEL.momentum_floor_pct, g));
     },
   },
+  {
+    id: 'category',
+    name: 'Category token rate',
+    describe: 'the token-bearing share of the protocol’s own category, shrunk toward the fit set’s base rate with 10 pseudo-counts — a category’s launch record, not a hand-set prior. Its raw is a placeholder: the feature is read off the fit set inside the logistic fit, so every fold scores it from its own training rows alone.',
+    raw: () => 0,
+  },
 ];
 
 /** One odds term's report card: its two held-out Brier scores and the verdict they earn. */
@@ -779,12 +830,24 @@ export interface OddsReport {
   records: number;
   token_bearing: number;
   base_rate: number;
+  /** Radar-7: the fit set — resolved outcomes only, protocols listed at least odds_mature_days. */
+  fit_records: number;
+  fit_token_bearing: number;
+  fit_mature_days: number;
   brier_base_10fold: number;
   brier_base_walkforward: number;
   brier_10fold: number;
   brier_walkforward: number;
+  /** Radar-7: the same fitted procedure scored on the whole record (base + model), so the
+   * mature fit can be compared head-to-head with radar-6's all-record 0.2922. */
+  brier_base_10fold_all: number;
+  brier_base_walkforward_all: number;
+  brier_10fold_all: number;
+  brier_walkforward_all: number;
   terms: OddsTermRow[];
   kept_terms: string[];
+  /** Radar-7: the forward-selection steps that chose kept_terms, each with the Brier gains it earned in both tests. */
+  selection_steps: { term: string; gain_10fold: number; gain_walkforward: number }[];
   coefficients: Record<string, number>;
 }
 
@@ -797,15 +860,36 @@ interface OddsRow {
 const sigmoid = (z: number): number => 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
 const clipOdds = (v: number): number => Math.min(MODEL.odds_clip_hi, Math.max(MODEL.odds_clip_lo, v));
 
+/** A category's token-bearing share inside a fit set, shrunk toward the set's base rate with 10 pseudo-counts, so a category with few members cannot shout. */
+function categoryRates(rows: OddsRow[]): { rates: Map<string, number>; base: number } {
+  const base = rows.reduce((s, r) => s + r.y, 0) / Math.max(rows.length, 1);
+  const byCat = new Map<string, { n: number; k: number }>();
+  for (const r of rows) {
+    const c = r.p.category ?? 'Uncategorised';
+    const cell = byCat.get(c) ?? { n: 0, k: 0 };
+    cell.n += 1;
+    cell.k += r.y;
+    byCat.set(c, cell);
+  }
+  const rates = new Map<string, number>();
+  for (const [c, cell] of byCat) rates.set(c, (cell.k + 10 * base) / (cell.n + 10));
+  return { rates, base };
+}
+
 /**
  * A logistic fit by full-batch gradient descent: features standardized on the fit set, an
  * L2 pull on the term weights (never on the intercept), fixed iterations and a fixed step, so
  * the same record always fits the same weights. Returns the predictor and the fitted weights
  * (per standard deviation of each term), so the published coefficients are the fit's own.
+ * The category term is the one feature read off the fit set itself: each fold scores it
+ * from its own training rows, so no held-out row's outcome leaks into its own odds.
  */
-function fitLogistic(rows: OddsRow[], termIds: string[], asOf: string): { predict: (p: SnapshotProtocol) => number; weights: number[]; defs: OddsTermDef[] } {
+export function fitLogistic(rows: OddsRow[], termIds: string[], asOf: string): { predict: (p: SnapshotProtocol) => number; weights: number[]; defs: OddsTermDef[] } {
   const defs = ODDS_TERMS.filter((t) => termIds.includes(t.id));
-  const feats = rows.map((r) => defs.map((d) => d.raw(r.p, asOf)));
+  const cat = defs.some((d) => d.id === 'category') ? categoryRates(rows) : null;
+  const feature = (d: OddsTermDef, p: SnapshotProtocol): number =>
+    d.id === 'category' ? (cat!.rates.get(p.category ?? 'Uncategorised') ?? cat!.base) : d.raw(p, asOf);
+  const feats = rows.map((r) => defs.map((d) => feature(d, r.p)));
   const dims = defs.length;
   const mean: number[] = [];
   const sd: number[] = [];
@@ -817,6 +901,19 @@ function fitLogistic(rows: OddsRow[], termIds: string[], asOf: string): { predic
     sd.push(Math.sqrt(varr) > 1e-9 ? Math.sqrt(varr) : 1);
   }
   const z = feats.map((f) => f.map((v, j) => (v - mean[j]!) / sd[j]!));
+  // Radar-7: the fit never extrapolates a slope past the record it fitted. A protocol
+  // younger than every row in the fit set reads its age as the youngest fitted age —
+  // the slope was fitted on resolved outcomes, and a young protocol's launch odds are
+  // the boundary's, not a linear dive to the clip floor. Each term's standardised value
+  // is clamped to the fit set's own observed range at predict time.
+  const zlo: number[] = [];
+  const zhi: number[] = [];
+  for (let j = 0; j < dims; j++) {
+    const col = z.map((row) => row[j]!);
+    zlo.push(Math.min(...col));
+    zhi.push(Math.max(...col));
+  }
+  const clampZ = (v: number, j: number): number => Math.min(zhi[j]!, Math.max(zlo[j]!, v));
   const base = rows.reduce((s, r) => s + r.y, 0) / Math.max(rows.length, 1);
   const w: number[] = new Array(dims + 1).fill(0);
   w[0] = Math.log(Math.min(0.99, Math.max(0.01, base)) / (1 - Math.min(0.99, Math.max(0.01, base))));
@@ -839,7 +936,7 @@ function fitLogistic(rows: OddsRow[], termIds: string[], asOf: string): { predic
   const predict = (p: SnapshotProtocol): number => {
     let s = w[0]!;
     defs.forEach((d, j) => {
-      s += w[j + 1]! * ((d.raw(p, asOf) - mean[j]!) / sd[j]!);
+      s += w[j + 1]! * clampZ((feature(d, p) - mean[j]!) / sd[j]!, j);
     });
     return clipOdds(sigmoid(s));
   };
@@ -847,7 +944,7 @@ function fitLogistic(rows: OddsRow[], termIds: string[], asOf: string): { predic
 }
 
 /** The Brier score of one term configuration under one train/test scheme. */
-function oddsBrier(rows: OddsRow[], termIds: string[], asOf: string, scheme: 'fold10' | 'walkforward'): number {
+export function oddsBrier(rows: OddsRow[], termIds: string[], asOf: string, scheme: 'fold10' | 'walkforward'): number {
   let pairs: { train: OddsRow[]; test: OddsRow[] }[] = [];
   if (scheme === 'fold10') {
     const sorted = [...rows].sort((a, b) => (a.p.slug < b.p.slug ? -1 : 1));
@@ -881,6 +978,49 @@ function oddsBrier(rows: OddsRow[], termIds: string[], asOf: string, scheme: 'fo
 }
 
 /**
+ * The Brier score of the shipped procedure on the whole record: the same fold structure
+ * as oddsBrier, but each fold's model is fitted on the mature rows of its training window
+ * only and scored on every test row — the out-of-sample figure for the model the board
+ * actually prints, comparable head-to-head with radar-6's all-record Brier. For the base
+ * (no terms) the prediction is the mature training window's token rate.
+ */
+export function oddsBrierProcedure(rows: OddsRow[], termIds: string[], asOf: string, scheme: 'fold10' | 'walkforward'): number {
+  const mature = (rs: OddsRow[]): OddsRow[] =>
+    rs.filter((r) => (ageDays(asOf, r.p.listed_at) ?? MODEL.unknown_age_days) >= MODEL.odds_mature_days);
+  let pairs: { train: OddsRow[]; test: OddsRow[] }[] = [];
+  if (scheme === 'fold10') {
+    const sorted = [...rows].sort((a, b) => (a.p.slug < b.p.slug ? -1 : 1));
+    for (let f = 0; f < 10; f++) {
+      const test = sorted.filter((_, i) => i % 10 === f);
+      const train = sorted.filter((_, i) => i % 10 !== f);
+      if (test.length > 0) pairs.push({ train, test });
+    }
+  } else {
+    pairs = walkForwardSplits(rows);
+  }
+  let sum = 0;
+  let n = 0;
+  for (const { train, test } of pairs) {
+    const fitRows = mature(train);
+    if (termIds.length === 0) {
+      const base = fitRows.reduce((s, r) => s + r.y, 0) / Math.max(fitRows.length, 1);
+      for (const r of test) {
+        sum += (base - r.y) * (base - r.y);
+        n++;
+      }
+    } else {
+      const predict = fitLogistic(fitRows, termIds, asOf).predict;
+      for (const r of test) {
+        const d = predict(r.p) - r.y;
+        sum += d * d;
+        n++;
+      }
+    }
+  }
+  return n > 0 ? sum / n : 1;
+}
+
+/**
  * Fit the token odds to the snapshot's own record and test every term twice. The record is
  * every protocol in the snapshot; the outcome is whether the record carries a token. A term
  * is kept only when it lowers the Brier score in both the ten-fold test and the walk-forward
@@ -889,28 +1029,82 @@ function oddsBrier(rows: OddsRow[], termIds: string[], asOf: string, scheme: 'fo
  * in the record with these figures, the share that carry a token — never a forecast of
  * whether or when any one protocol launches.
  */
+/**
+ * Fit the token odds to the snapshot's own record and test every term twice. Radar-7
+ * fits on RESOLVED outcomes only: protocols listed at least odds_mature_days (730), whose
+ * token outcome is no longer censored by youth — a young protocol that has not launched
+ * yet is coded identically to one that never will, so fitting on the whole record made
+ * the age term measure time-to-launch and turned growth's weight into youth's shadow.
+ * Terms are chosen by forward selection on the mature fit set (see the code): each added
+ * term must lower the Brier score in BOTH the ten-fold test and the walk-forward test by
+ * at least 0.001, because a term can look useless alone and still carry signal beside
+ * another. The fitted model is then applied to every protocol, young or mature — the odds
+ * this returns are the record's odds, never a forecast of whether or when any one
+ * protocol launches — and the same procedure is scored on the whole record so it can be
+ * compared with radar-6's all-record Brier head-to-head. The fit never extrapolates a
+ * slope past the record it fitted: a protocol younger than the fit set reads its age as
+ * the youngest fitted age (see fitLogistic).
+ */
 export function fitTokenOdds(snapshot: Snapshot): { report: OddsReport; oddsBySlug: Map<string, number> } {
   const asOf = snapshot.as_of;
   const rows: OddsRow[] = snapshot.protocols.map((p) => ({ p, y: recordsToken(p) ? 1 : 0 }));
-  const base10 = oddsBrier(rows, [], asOf, 'fold10');
-  const baseWf = oddsBrier(rows, [], asOf, 'walkforward');
-  const terms: OddsTermRow[] = [];
-  const kept: string[] = [];
+  const fitRows = rows.filter((r) => (ageDays(asOf, r.p.listed_at) ?? MODEL.unknown_age_days) >= MODEL.odds_mature_days);
+  const base10 = oddsBrier(fitRows, [], asOf, 'fold10');
+  const baseWf = oddsBrier(fitRows, [], asOf, 'walkforward');
+  // Each term's alone-scores, for the published term table: what one term does by itself.
+  const alone = new Map<string, { b10: number; bwf: number }>();
   for (const def of ODDS_TERMS) {
-    const b10 = oddsBrier(rows, [def.id], asOf, 'fold10');
-    const bwf = oddsBrier(rows, [def.id], asOf, 'walkforward');
-    const helps = b10 <= base10 - 0.001 && bwf <= baseWf - 0.001;
-    const hurts = b10 >= base10 + 0.001 && bwf >= baseWf + 0.001;
-    const verdict: OddsTermRow['verdict'] = helps ? 'kept' : hurts ? 'must not help' : 'tested, not kept';
-    if (helps) kept.push(def.id);
-    terms.push({ id: def.id, name: def.name, describe: def.describe, brier_10fold: round4(b10), brier_walkforward: round4(bwf), verdict });
+    alone.set(def.id, {
+      b10: oddsBrier(fitRows, [def.id], asOf, 'fold10'),
+      bwf: oddsBrier(fitRows, [def.id], asOf, 'walkforward'),
+    });
   }
-  const brier10 = oddsBrier(rows, kept, asOf, 'fold10');
-  const brierWf = oddsBrier(rows, kept, asOf, 'walkforward');
-  const fitted = fitLogistic(rows, kept, asOf);
+  // Forward selection, not a greedy alone-test: a single term can look useless alone and
+  // still carry signal beside another (age alone fails the walk-forward bar on the mature
+  // set yet adds 0.025 to the walk-forward Brier beside category). Start from the base
+  // rate; at each step add the term that most improves the walk-forward Brier among those
+  // that improve BOTH tests by at least 0.001; stop when no term clears the bar in both.
+  // The combination is what the tests judge — the alone-scores are reference, not the rule.
+  const kept: string[] = [];
+  const selectionSteps: { term: string; gain_10fold: number; gain_walkforward: number }[] = [];
+  let cur10 = base10;
+  let curWf = baseWf;
+  for (;;) {
+    let best: { id: string; b10: number; bwf: number } | null = null;
+    for (const def of ODDS_TERMS) {
+      if (kept.includes(def.id)) continue;
+      const b10 = oddsBrier(fitRows, [...kept, def.id], asOf, 'fold10');
+      const bwf = oddsBrier(fitRows, [...kept, def.id], asOf, 'walkforward');
+      if (b10 <= cur10 - 0.001 && bwf <= curWf - 0.001 && (best === null || bwf < best.bwf)) {
+        best = { id: def.id, b10, bwf };
+      }
+    }
+    if (best === null) break;
+    selectionSteps.push({ term: best.id, gain_10fold: round4(cur10 - best.b10), gain_walkforward: round4(curWf - best.bwf) });
+    kept.push(best.id);
+    cur10 = best.b10;
+    curWf = best.bwf;
+  }
+  const terms: OddsTermRow[] = ODDS_TERMS.map((def) => {
+    const a = alone.get(def.id)!;
+    const verdict: OddsTermRow['verdict'] = kept.includes(def.id)
+      ? 'kept'
+      : a.b10 >= base10 + 0.001 && a.bwf >= baseWf + 0.001
+        ? 'must not help'
+        : 'tested, not kept';
+    return { id: def.id, name: def.name, describe: def.describe, brier_10fold: round4(a.b10), brier_walkforward: round4(a.bwf), verdict };
+  });
+  const brier10 = oddsBrier(fitRows, kept, asOf, 'fold10');
+  const brierWf = oddsBrier(fitRows, kept, asOf, 'walkforward');
+  const base10All = oddsBrierProcedure(rows, [], asOf, 'fold10');
+  const baseWfAll = oddsBrierProcedure(rows, [], asOf, 'walkforward');
+  const brier10All = oddsBrierProcedure(rows, kept, asOf, 'fold10');
+  const brierWfAll = oddsBrierProcedure(rows, kept, asOf, 'walkforward');
+  const fitted = fitLogistic(fitRows, kept, asOf);
   const oddsBySlug = new Map<string, number>();
   for (const p of snapshot.protocols) oddsBySlug.set(p.slug, fitted.predict(p));
-  const coefficients: Record<string, number> = { base_rate: round4(rows.reduce((s, r) => s + r.y, 0) / Math.max(rows.length, 1)) };
+  const fitBase = fitRows.reduce((s, r) => s + r.y, 0) / Math.max(fitRows.length, 1);
+  const coefficients: Record<string, number> = { base_rate: round4(fitBase) };
   fitted.defs.forEach((d, j) => {
     coefficients[d.id] = round4(fitted.weights[j + 1]!);
   });
@@ -919,12 +1113,20 @@ export function fitTokenOdds(snapshot: Snapshot): { report: OddsReport; oddsBySl
       records: rows.length,
       token_bearing: rows.reduce((s, r) => s + r.y, 0),
       base_rate: round4(rows.reduce((s, r) => s + r.y, 0) / Math.max(rows.length, 1)),
+      fit_records: fitRows.length,
+      fit_token_bearing: fitRows.reduce((s, r) => s + r.y, 0),
+      fit_mature_days: MODEL.odds_mature_days,
       brier_base_10fold: round4(base10),
       brier_base_walkforward: round4(baseWf),
       brier_10fold: round4(brier10),
       brier_walkforward: round4(brierWf),
+      brier_base_10fold_all: round4(base10All),
+      brier_base_walkforward_all: round4(baseWfAll),
+      brier_10fold_all: round4(brier10All),
+      brier_walkforward_all: round4(brierWfAll),
       terms,
       kept_terms: kept,
+      selection_steps: selectionSteps,
       coefficients,
     },
     oddsBySlug,
@@ -1062,13 +1264,9 @@ function chainOf(p: SnapshotProtocol): string {
   return p.chains.length > 0 ? p.chains[0]! : 'its main chain';
 }
 
-/** How much capital a farm position needs, from the protocol's own TVL: bigger rooms, more farmers. */
+/** How much capital a farm position needs: 0.02% of the protocol's TVL (at least $50), so the claim the plan farms toward scales with the room it farms in — a fixed $250 buys cents of claim on a billion-dollar protocol and nothing on a small one. */
 function capitalFor(p: SnapshotProtocol): number {
-  if (p.tvl_usd >= 5_000_000_000) return 500;
-  if (p.tvl_usd >= 1_000_000_000) return 250;
-  if (p.tvl_usd >= 250_000_000) return 150;
-  if (p.tvl_usd >= 50_000_000) return 100;
-  return 50;
+  return Math.max(MODEL.farm_capital_min_usd, Math.round((p.tvl_usd * MODEL.farm_capital_pct) / 10) * 10);
 }
 
 /** How long a qualifying window runs, from the protocol's age: younger rooms count over more snapshots. */
@@ -1187,11 +1385,17 @@ function stepText(text: string, cost: string, time: string): string {
   return s;
 }
 
+/** The plan's own hours, from its steps' stated minutes: 65 once (10 setup + 15 open + 10 second action + 10 second position + 20 claim and unwind) and 30 a week over the hold (10 weekly habit + 10 eligibility check + 10 watching). farmSteps and farmEconomics must agree on these two numbers. */
+const FARM_ONCE_MINUTES = 65;
+const FARM_WEEKLY_MINUTES = 30;
+
 /**
- * One protocol's farm plan: six steps built from its own record — its category's playbook, its
- * first chain's gas prices, capital scaled to its TVL and a hold window scaled to its age. Two
- * protocols share a step only where the step is the same advice for everyone (wallet hygiene,
- * claiming safely), and even there the figures are the protocol's own.
+ * One protocol's farm plan: ten steps built from its own record — its category's playbook,
+ * its first chain's gas prices, capital sized to its TVL and a hold window scaled to its
+ * age — plus a numeric exit rule: withdraw the whole position if its TVL prints 17%
+ * under the snapshot's figure on two weekly checks in a row. Two protocols share a step
+ * only where the step is the same advice for everyone (wallet hygiene, claiming safely),
+ * and even there the figures are the protocol's own.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): string[] {
   const chain = chainOf(p);
@@ -1199,6 +1403,9 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): string[] {
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
   const play = playbookFor(p);
+  const second = Math.max(25, Math.round(capital / 4));
+  const exitTvl = Math.round(p.tvl_usd * 0.83).toLocaleString('en-US');
+  const snapshotTvl = Math.round(p.tvl_usd).toLocaleString('en-US');
   return [
     stepText(
       `Start from a fresh wallet that holds only the funds you mean to farm ${p.name} with, keep its seed phrase offline, and send one small test transaction first.`,
@@ -1207,16 +1414,36 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): string[] {
     ),
     stepText(play.open(p.name, chain, capital), `$${capital} of capital, ${gas.perTx}`, '15 minutes to set up'),
     stepText(play.second(p.name, chain, capital), gas.perTx, '10 minutes, a week after the first step'),
+    stepText(
+      `Split a second $${second} into a second position in ${p.name} on ${chain} — a different pool, vault or market from the first — so the wallet follows more than one of its strategies instead of one touch.`,
+      gas.perTx,
+      '10 minutes, a week after the second step',
+    ),
     stepText(play.weekly(p.name, chain), gas.weekly, '10 minutes a week'),
+    stepText(
+      `Check ${p.name}'s points dashboard or programme page once a week and confirm the farming wallet still qualifies; record the date and any change in the farm log.`,
+      'nothing to check',
+      '10 minutes a week',
+    ),
     stepText(
       `Hold the position for at least ${hold} days so the activity stands in more than one weekly snapshot, and keep a farm log of the wallet, the dates and every transaction hash.`,
       `the $${capital} stays in the position for the whole window`,
       `${hold} days`,
     ),
     stepText(
-      `Watch ${p.name}'s own page and announcements for a points programme or a token announcement, claim only from links the protocol itself publishes, and unwind the position once any claim window closes.`,
+      `Withdraw the whole position if ${p.name}'s TVL prints below $${exitTvl} — 17% under the $${snapshotTvl} in this snapshot — on two weekly checks in a row; a falling TVL means the room is emptying faster than any claim is worth.`,
+      'nothing unless the rule fires, then one unwind’s gas',
+      'checked in the weekly review',
+    ),
+    stepText(
+      `Watch ${p.name}'s own page and announcements for a points programme or a token announcement, and claim only from links the protocol itself publishes.`,
       'nothing to watch, and never pay a fee to claim',
-      '10 minutes a week of watching, 20 minutes to unwind',
+      '10 minutes a week of watching',
+    ),
+    stepText(
+      `Claim the distribution when its window opens, then unwind the position once the claim window closes and log the final balances.`,
+      'one unwind’s gas',
+      '20 minutes to unwind',
     ),
   ];
 }
@@ -1241,61 +1468,54 @@ export interface FarmEconomics {
 }
 
 /**
- * The netting: the plan's gas over its own hold window (setup, open, second, the weekly habit
- * and the unwind), priced at the chain's mid estimates — capital is a position, not a cost, and
- * is stated separately. The verdict follows the published thresholds: skip when the value rests
- * on the universe alone, or when a weak signal meets one-or-two-peer evidence; farm when the
- * signal is 55 or better and the row's confidence across its three lenses is 45 or better;
- * thin for everything between.
+ * The netting: the plan's gas over its own hold window (open, second action, second
+ * position and unwind at the chain's per-transaction price, plus the weekly habit at the
+ * chain's weekly price — the setup test transaction is the step's own under-$3, not gas),
+ * priced at the chain's mid estimates — capital is a position, not a cost, and is stated
+ * separately.
  *
- * Radar-6 adds the hour figure without touching the verdict: the plan's time is the sum of
- * its own steps' stated minutes (10 setup + 15 open + 10 second + 20 unwind once, 10 for the
- * weekly habit and 10 for watching, per week of the hold), and the claim it farms toward is
- * the row's odds-weighted implied value times the published 10% drop share times the plan's
- * pro-rata share of the protocol (capital over TVL plus capital). NET/HOUR is that claim
- * minus the plan's cost, over the plan's hours.
+ * Radar-7 takes the verdict from the net itself, because radar-6 farmed rows whose
+ * NET/HOUR was negative: the old verdict compared the plan's cost to the whole implied
+ * value while the farmer's actual claim was cents on a fixed $250 position. Now a row
+ * farms only when its plan nets at least $25 an hour at its own size and the claim covers
+ * the plan's cost; it is thin when it covers its gas but not the floor; anything else is
+ * a skip — including a price that rests on the universe median alone, which no net can
+ * rescue. The plan's time is the sum of its own steps' stated minutes (65 once, 30 a
+ * week over the hold), and the claim it farms toward is the row's odds-weighted implied
+ * value times the published 10% drop share times the plan's pro-rata share of the
+ * protocol (capital over TVL plus capital). NET/HOUR is that claim minus the plan's
+ * cost, over the plan's hours.
  */
 export function farmEconomics(
   p: SnapshotProtocol,
   age: number | null,
-  signal: number,
   evidence: Evidence,
   implied: number,
-  confidence: number,
 ): FarmEconomics {
   const gas = gasProfile(chainOf(p));
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
   const weeks = Math.ceil(hold / 7);
-  const cost = round2(gas.perTxUsd * 3 + gas.weeklyUsd * weeks);
+  const cost = round2(gas.perTxUsd * 4 + gas.weeklyUsd * weeks);
   const pct = implied > 0 ? cost / implied : 1;
+  const planHours = (FARM_ONCE_MINUTES + FARM_WEEKLY_MINUTES * weeks) / 60;
+  const expectedClaim = implied * MODEL.farm_drop_share * (capital / Math.max(p.tvl_usd + capital, 1));
+  const netPerHour = (expectedClaim - cost) / planHours;
   let verdict: FarmVerdict;
   let reason: string;
   if (evidence === 'universe') {
     verdict = 'skip';
     reason = 'the implied value rests on the universe median alone — no peer in its category prices it, so the plan’s cost buys a guess, not a claim';
-  } else if (signal < 20 && evidence === 'thin') {
-    verdict = 'skip';
-    reason = `signal ${signal} of 100 and a price resting on one or two peers — too little behind the claim to spend gas on yet`;
-  } else if (signal >= 55 && confidence >= 45) {
+  } else if (netPerHour >= MODEL.hourly_floor_usd && expectedClaim > cost) {
     verdict = 'farm';
-    reason = `signal ${signal} of 100 and confidence ${confidence} of 100 across its three lenses, and the whole plan costs ${(pct * 100).toFixed(3)}% of the implied value — the spend is small against the claim`;
-  } else if (signal >= 55) {
+    reason = `nets $${round2(netPerHour)} an hour at its $${capital} size, above the $${MODEL.hourly_floor_usd} floor, and the expected claim of $${round2(expectedClaim)} covers the $${cost} plan cost`;
+  } else if (netPerHour >= 0) {
     verdict = 'thin';
-    reason = `signal ${signal} of 100 but confidence only ${confidence} of 100 — its three lenses do not agree closely enough to farm at full size yet`;
-  } else if (evidence === 'thin') {
-    verdict = 'thin';
-    reason = 'the price rests on one or two traded peers — worth a small position only, sized down from the plan, until more of its category trades';
-  } else if (signal < 55) {
-    verdict = 'thin';
-    reason = `signal ${signal} of 100 — worth a small position only, sized down from the plan, until the record strengthens`;
+    reason = `nets $${round2(netPerHour)} an hour — it covers its $${cost} gas but not the $${MODEL.hourly_floor_usd} floor for a full-size farm, so size it down from the plan`;
   } else {
-    verdict = 'thin';
-    reason = `the plan costs ${(pct * 100).toFixed(2)}% of the implied value, past the ${(MODEL.farm_cost_pct_max * 100).toFixed(1)}% line the radar farms under — the claim is too small for its gas`;
+    verdict = 'skip';
+    reason = `nets $${round2(netPerHour)} an hour — the expected claim of $${round2(expectedClaim)} does not cover the $${cost} plan cost, so farming it loses money`;
   }
-  const planHours = (55 + 20 * weeks) / 60;
-  const expectedClaim = implied * MODEL.farm_drop_share * (capital / Math.max(p.tvl_usd + capital, 1));
-  const netPerHour = (expectedClaim - cost) / planHours;
   return {
     capital_usd: capital,
     hold_days: hold,
@@ -1483,6 +1703,7 @@ function boardCandidates(snapshot: Snapshot): SnapshotProtocol[] {
 interface Analysis {
   peers: PricedPeer[];
   validation: Validation;
+  calibration: ResidualCalibration;
   table: ReturnType<typeof categoryMultiples>;
   odds: OddsReport;
   oddsBySlug: Map<string, number>;
@@ -1500,9 +1721,11 @@ function analyze(snapshot: Snapshot): Analysis {
   if (cached !== undefined) return cached;
   const peers = pricedPeers(snapshot);
   const oddsFit = fitTokenOdds(snapshot);
+  const validation = runValidation(peers);
   const analysis: Analysis = {
     peers,
-    validation: runValidation(peers),
+    validation,
+    calibration: residualCalibration(peers, validation.winner),
     table: categoryMultiples(peers),
     odds: oddsFit.report,
     oddsBySlug: oddsFit.oddsBySlug,
@@ -1513,11 +1736,10 @@ function analyze(snapshot: Snapshot): Analysis {
 
 /** The board, strongest first: fitted price, refit ranges, lenses, comps, netted farm plans. */
 export function buildBoard(snapshot: Snapshot): BoardRow[] {
-  const { peers, validation, table, oddsBySlug } = analyze(snapshot);
+  const { peers, validation, calibration, table, oddsBySlug } = analyze(snapshot);
   const winner = CANDIDATES.find((c) => c.id === validation.winner)!;
   const predict = winner.fit(peers);
   const candidates = boardCandidates(snapshot);
-  const ranges = bootstrapRanges(peers, validation.winner, candidates, snapshot.as_of, (p, value) => value * (productInfo(p)?.haircut ?? 1) * round4(oddsBySlug.get(p.slug) ?? 0));
   const logTvls = candidates.map((p) => Math.log10(Math.max(p.tvl_usd, 1)));
   const logMin = Math.min(...logTvls);
   const logMax = Math.max(...logTvls);
@@ -1550,9 +1772,11 @@ export function buildBoard(snapshot: Snapshot): BoardRow[] {
       p25: table.globalP25,
       p75: table.globalP75,
     };
-    const cell = ranges.get(p.slug)!;
-    const low = Math.max(1, Math.min(implied, Math.round(quantile(cell.values, 0.1))));
-    const high = Math.max(implied, Math.round(quantile(cell.values, 0.9)));
+    // Radar-7: the printed range is the residual calibration's band for this row's TVL —
+    // point ×/÷ 10^q80 — so the range describes the odds-weighted figure the row prints.
+    const half = bandFor(calibration, p.tvl_usd).q80_abs_log_err;
+    const low = Math.max(1, Math.round(implied / Math.pow(10, half)));
+    const high = Math.round(implied * Math.pow(10, half));
     const signal = conviction(p, adj.age, adj.growthPct, logMin, logMax);
     const evidence = evidenceFor(peer.peers);
     const confidence = confidenceFor(lens.distinctPeers, spread);
@@ -1567,8 +1791,8 @@ export function buildBoard(snapshot: Snapshot): BoardRow[] {
       implied,
       low,
       high,
-      rankLow: Math.max(1, Math.round(quantile(cell.ranks, 0.05))),
-      rankHigh: Math.round(quantile(cell.ranks, 0.95)),
+      rankLow: 0, // filled below, once every row's point estimate is known
+      rankHigh: 0,
       lens,
       spread,
       peer,
@@ -1576,8 +1800,17 @@ export function buildBoard(snapshot: Snapshot): BoardRow[] {
       evidence,
       confidence,
       flags: flagsFor(p, { peer, momentumMult: adj.momentumMult, age: adj.age, lensSpread: spread, product: product !== null }),
-      farm: farmEconomics(p, adj.age, signal, evidence, implied, confidence),
+      farm: farmEconomics(p, adj.age, evidence, implied),
     };
+  });
+  // Radar-7: a row's rank range is the rank its high and low values would take among the
+  // board's own point estimates — rank_low is the best (smallest-numbered) rank the row's
+  // high value would take, rank_high the worst rank its low value would take, so a wide
+  // band honestly spans many ranks and a narrow one few.
+  const implieds = scored.map((s) => s.implied);
+  scored.forEach((s, i) => {
+    s.rankLow = 1 + implieds.filter((v, j) => j !== i && v > s.high).length;
+    s.rankHigh = 1 + implieds.filter((v, j) => j !== i && v > s.low).length;
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   return scored.map((s, i) => ({
@@ -1734,7 +1967,7 @@ function buildIntegrity(
     {
       label: 'Every printed range holds its value',
       ok: board.every((r) => r.implied_low_usd <= r.implied_value_usd && r.implied_value_usd <= r.implied_high_usd),
-      detail: 'each row’s implied value sits inside its own refit band',
+      detail: 'each row’s implied value sits inside its own residual band',
     },
     {
       label: 'Every farm plan is fully written',
